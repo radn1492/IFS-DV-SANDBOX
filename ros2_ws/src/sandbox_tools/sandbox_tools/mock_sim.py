@@ -43,7 +43,7 @@ from sandbox_tools import contract
 from sandbox_tools.node_utils import run
 from sandbox_tools.geometry import quat_from_yaw
 from sandbox_tools.pointcloud import make_cloud
-from sandbox_tools.powertrain import TORQUE_MAX, TORQUE_MIN
+from sandbox_tools.powertrain import TORQUE_MAX, TORQUE_MIN, regen_fade
 
 COLOR_NAMES = {"yellow": FsCone.YELLOW, "blue": FsCone.BLUE,
                "big_orange": FsCone.ORANGE_BIG, "orange_big": FsCone.ORANGE_BIG,
@@ -102,6 +102,7 @@ class MockSim(Node):
         self.declare_parameter("mass", 230.0)            # kg
         self.declare_parameter("yaw_inertia", 110.0)     # kg m^2
         self.declare_parameter("track_width", 1.2)       # m, rear
+        self.declare_parameter("regen_fade_speed", 2.0)  # m/s, regen fades out below this (placeholder)
         self.declare_parameter("yaw_damping_tau", 0.15)  # s, how fast the tyres cancel the extra yaw rate
 
         track = self.get_parameter("track").value
@@ -200,22 +201,33 @@ class MockSim(Node):
         elif stale:
             t_left = t_right = 0.0
         else:
-            t_left = t_right = self.cmd.throttle
+            t_left = t_right = float(np.clip(self.cmd.throttle, 0.0, 1.0))   # as before: no regen
             if self.motor_time > -1e8:
                 self.warn_once("stall", "/motor_command stopped for more than 0.5 s: back to "
                                "/control_command throttle on both motors (no regen, no e-diff).")
+        if motor_fresh and not stale and self.cmd.brake > 0.0:
+            # Two-motor modes: brake is the emergency brake, not speed control.
+            t_left = t_right = 0.0
+            if self.v > 0.1:   # holding the brake while stopped (e.g. waiting for a path) is fine
+                self.get_logger().warning(
+                    f"EMERGENCY brake ({self.cmd.brake:.2f}) at {self.v:.1f} m/s: motors cut. For normal "
+                    "braking use negative throttle (regen, down to -0.2), not brake.", throttle_duration_sec=5.0)
         if motor_fresh and "throttle" not in self.warned and not stale and self.cmd.throttle > 0.05:
             self.warned.add("throttle")        # check once: who publishes /motor_command?
             who = [i.node_name for i in self.get_publishers_info_by_topic(contract.MOTOR_COMMAND)]
             if who and "powertrain" not in who:
                 self.get_logger().warning(
                     f"/motor_command ({', '.join(who)}) sets the motor torque: the throttle in "
-                    "/control_command is ignored. Steering and brake still come from it.")
-        if not (TORQUE_MIN <= t_left <= TORQUE_MAX and TORQUE_MIN <= t_right <= TORQUE_MAX):
+                    "/control_command is ignored. Steering and the emergency brake still come from it.")
+        eps = 1e-6   # /motor_command is float32: -0.2 arrives as -0.20000000298
+        if not (TORQUE_MIN - eps <= t_left <= TORQUE_MAX + eps and TORQUE_MIN - eps <= t_right <= TORQUE_MAX + eps):
             self.warn_once("clip", f"motor torque out of range (left {t_left:.2f}, right {t_right:.2f}): "
                            f"clipped to [{TORQUE_MIN}, {TORQUE_MAX}].")
         t_left = float(np.clip(t_left, TORQUE_MIN, TORQUE_MAX))
         t_right = float(np.clip(t_right, TORQUE_MIN, TORQUE_MAX))
+        # The motors can't regen when slow: same for every mode (powertrain node or yours).
+        fade_speed = self.get_parameter("regen_fade_speed").value
+        t_left, t_right = regen_fade(t_left, self.v, fade_speed), regen_fade(t_right, self.v, fade_speed)
         torque = (t_left + t_right) / 2.0
         brake = 0.3 if stale else float(np.clip(self.cmd.brake, 0.0, 1.0))
         # The command is + = right, like IFSSIM. self.steer is + = left (y is left).
@@ -223,7 +235,7 @@ class MockSim(Node):
 
         # Steering: first-order lag towards the command.
         self.steer += (steer_cmd * MAX_STEER - self.steer) * min(1.0, dt / 0.08)
-        # Longitudinal: motors (+ regen), friction brake, drag, rolling resistance.
+        # Longitudinal: motors (+ regen), brake, drag, rolling resistance.
         a = (torque * self.get_parameter("max_accel").value
              - brake * self.get_parameter("max_decel").value
              - 0.02 * self.v * self.v - (0.3 if self.v > 0.05 else 0.0))
